@@ -2,7 +2,7 @@
 const http = require('http');
 const os = require('os');
 const { WebSocketServer } = require('ws');
-
+const crypto = require('crypto');
 const PORT = Number(process.env.PORT) || 8080;
 const MIN_PLAYERS = Number(process.env.MIN_PLAYERS) || 3; // set MIN_PLAYERS=2 for testing with 2 phones
 
@@ -218,7 +218,7 @@ function handle(p, m) {
       const room = newRoom(genCode(), p, settings);
       rooms.set(room.code, room);
       addPlayer(room, p, m);
-      send(p, { t: 'joined', you: p.id, ...lobbyInfo(room) });
+    send(p, { t: 'joined', you: p.id, token: p.token, ...lobbyInfo(room) });
       break;
     }
     case 'join': {
@@ -234,11 +234,27 @@ function handle(p, m) {
     }
     case 'start': {
       if (!r || r.state !== 'lobby' || r.hostId !== p.id) return;
+            for (const x of [...r.players.values()]) if (x.offline) leave(x); // do not start with players who are away
       if (r.players.size < MIN_PLAYERS) return send(p, { t: 'error', msg: `Need at least ${MIN_PLAYERS} players.` });
       startGame(r);
       break;
     }
     case 'leave': leave(p); break;
+        case 'rejoin': {
+      if (r) return; // this socket is already in a room
+      const room = rooms.get(String(m.code || '').toUpperCase().trim());
+      let old = null;
+      if (room) for (const x of room.players.values()) if (x.id === m.id && x.token && x.token === m.token) old = x;
+      if (!old) return send(p, { t: 'error', msg: 'Room not found. Check the code.' });
+      clearTimeout(old.grace);
+      old.offline = false;
+      const stale = old.ws;
+      old.ws = p.ws;
+      try { if (stale !== p.ws) stale.terminate(); } catch {}
+      p.redirect = old; // this socket now belongs to the returning player
+      send(old, { t: 'joined', you: old.id, token: old.token, ...lobbyInfo(room) });
+      break;
+    }
     case 'pos': {
       if (!r || r.state !== 'playing') return;
       const x = Number(m.x), y = Number(m.y);
@@ -333,16 +349,33 @@ function handle(p, m) {
 const server = http.createServer((req, res) => { res.writeHead(200); res.end('Suspect server is running\n'); });
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
 
+const GRACE_MS = 120000; // how long a lobby seat is kept after a connection drops
+
+function onSocketClosed(p, ws) {
+  if (p.ws !== ws) return; // an old socket closing after a successful rejoin
+  const r = p.room;
+  if (r && r.state === 'lobby') {
+    p.offline = true;
+    clearTimeout(p.grace);
+    p.grace = setTimeout(() => { if (p.offline) leave(p); }, GRACE_MS);
+  } else {
+    leave(p);
+  }
+}
+
 wss.on('connection', (ws) => {
-  const p = { id: 'p' + nextId++, ws, room: null };
+  let p = { id: 'p' + nextId++, token: crypto.randomBytes(8).toString('hex'), ws, room: null };
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
   ws.on('message', (raw) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }
-    if (m && typeof m === 'object') { try { handle(p, m); } catch (e) { console.error(e); } }
+    if (m && typeof m === 'object') {
+      try { handle(p, m); } catch (e) { console.error(e); }
+      if (p.redirect) p = p.redirect; // this socket now belongs to a player who rejoined
+    }
   });
-  ws.on('close', () => leave(p));
+  ws.on('close', () => onSocketClosed(p, ws));
   ws.on('error', () => {});
 });
 
